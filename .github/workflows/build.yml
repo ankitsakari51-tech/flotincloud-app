@@ -59,8 +59,8 @@ jobs:
                   applicationId "com.ffcloud.app"
                   minSdk 24
                   targetSdk 33
-                  versionCode 1
-                  versionName "1.0"
+                  versionCode 2
+                  versionName "1.1"
               }
               buildTypes {
                   release { minifyEnabled false }
@@ -79,19 +79,16 @@ jobs:
               <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-
               <application
                   android:label="FFCloud"
-                  android:usesCleartextTraffic="true"
-                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
-
+                  android:usesCleartextTraffic="false"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
-
                   <activity
                       android:name=".ClipboardActivity"
                       android:exported="false"
@@ -99,7 +96,6 @@ jobs:
                       android:excludeFromRecents="true"
                       android:noHistory="true"
                       android:taskAffinity="" />
-
                   <service android:name=".FloatingService" android:exported="false" />
               </application>
           </manifest>
@@ -108,83 +104,258 @@ jobs:
           cat << 'EOF' > app/src/main/java/com/ffcloud/app/MainActivity.java
           package com.ffcloud.app;
 
+          import android.Manifest;
           import android.app.Activity;
+          import android.app.AlertDialog;
           import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
           import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
           import android.provider.Settings;
+          import android.text.InputType;
           import android.view.Gravity;
+          import android.view.View;
+          import android.webkit.CookieManager;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
-          import android.widget.Button;
+          import android.widget.EditText;
           import android.widget.LinearLayout;
+          import android.widget.TextView;
           import android.widget.Toast;
 
           public class MainActivity extends Activity {
+              public static final String PREFS_NAME = "ffcloud_prefs";
+              public static final String KEY_URL = "server_url";
+              public static final String KEY_PIN = "server_pin";
+              public static final String DEFAULT_URL = "https://ffcloud.ai.studio";
+
               private WebView webView;
+              private SharedPreferences prefs;
+              private TextView toggleBtn;
+              private View statusDot;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
+                  prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                      getWindow().setStatusBarColor(Color.parseColor("#090C10"));
+                      getWindow().setNavigationBarColor(Color.parseColor("#090C10"));
+                  }
+
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                          requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 101);
+                      }
+                  }
 
                   LinearLayout root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(Color.parseColor("#090C10"));
 
+                  // Compact sleek top bar matching VMOS Cloud dark UI
                   LinearLayout bar = new LinearLayout(this);
                   bar.setOrientation(LinearLayout.HORIZONTAL);
-                  bar.setBackgroundColor(Color.parseColor("#0F172A"));
-                  bar.setPadding(16, 12, 16, 12);
+                  bar.setBackgroundColor(Color.parseColor("#090C10"));
+                  bar.setPadding(dp(12), dp(8), dp(12), dp(8));
                   bar.setGravity(Gravity.CENTER_VERTICAL);
 
-                  Button startBtn = new Button(this);
-                  startBtn.setText("Floating ON");
-                  startBtn.setTextColor(Color.WHITE);
-                  startBtn.setBackgroundColor(Color.parseColor("#2563EB"));
-                  startBtn.setOnClickListener(v -> {
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
-                          Toast.makeText(this, "Allow 'Display over other apps' first", Toast.LENGTH_LONG).show();
-                          Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                  Uri.parse("package:" + getPackageName()));
-                          startActivity(i);
-                      } else {
-                          Intent svc = new Intent(this, FloatingService.class);
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                              startForegroundService(svc);
-                          } else {
-                              startService(svc);
-                          }
-                      }
-                  });
+                  // Single ON/OFF pill toggle
+                  LinearLayout toggleWrap = new LinearLayout(this);
+                  toggleWrap.setOrientation(LinearLayout.HORIZONTAL);
+                  toggleWrap.setGravity(Gravity.CENTER_VERTICAL);
+                  toggleWrap.setPadding(dp(12), dp(7), dp(14), dp(7));
+                  toggleWrap.setOnClickListener(v -> handleToggleClick());
 
-                  Button stopBtn = new Button(this);
-                  stopBtn.setText("OFF");
-                  stopBtn.setTextColor(Color.WHITE);
-                  stopBtn.setBackgroundColor(Color.parseColor("#DC2626"));
-                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                  statusDot = new View(this);
+                  LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(8), dp(8));
+                  dotLp.setMargins(0, 0, dp(8), 0);
+                  toggleWrap.addView(statusDot, dotLp);
+
+                  toggleBtn = new TextView(this);
+                  toggleBtn.setTextSize(12);
+                  toggleBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                  toggleBtn.setAllCaps(false);
+                  toggleWrap.addView(toggleBtn);
+                  toggleWrap.setTag("toggle_wrap");
+
+                  LinearLayout.LayoutParams toggleLp = new LinearLayout.LayoutParams(
                           LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                  lp.setMargins(16, 0, 0, 0);
-                  stopBtn.setLayoutParams(lp);
-                  stopBtn.setOnClickListener(v -> stopService(new Intent(this, FloatingService.class)));
+                  bar.addView(toggleWrap, toggleLp);
 
-                  bar.addView(startBtn);
-                  bar.addView(stopBtn);
+                  // Spacer
+                  View spacer = new View(this);
+                  bar.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+                  // Subtle PIN / URL setup pill
+                  TextView cfgBtn = new TextView(this);
+                  cfgBtn.setText("\u2699 PIN");
+                  cfgBtn.setTextSize(11);
+                  cfgBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                  cfgBtn.setTextColor(Color.parseColor("#CBD5E1"));
+                  cfgBtn.setPadding(dp(11), dp(7), dp(11), dp(7));
+                  GradientDrawable cfgBg = new GradientDrawable();
+                  cfgBg.setCornerRadius(dp(999));
+                  cfgBg.setColor(Color.parseColor("#111722"));
+                  cfgBg.setStroke(dp(1), Color.parseColor("#243040"));
+                  cfgBtn.setBackground(cfgBg);
+                  cfgBtn.setOnClickListener(v -> showConfigDialog());
+                  bar.addView(cfgBtn);
+
+                  // Thin hairline divider matching website header
+                  View divider = new View(this);
+                  divider.setBackgroundColor(Color.parseColor("#18202B"));
 
                   webView = new WebView(this);
+                  webView.setBackgroundColor(Color.parseColor("#090C10"));
                   WebSettings ws = webView.getSettings();
                   ws.setJavaScriptEnabled(true);
                   ws.setDomStorageEnabled(true);
+                  CookieManager cm = CookieManager.getInstance();
+                  cm.setAcceptCookie(true);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                      cm.setAcceptThirdPartyCookies(webView, true);
+                  }
                   webView.setWebViewClient(new WebViewClient());
-                  webView.loadUrl("https://ffcloud.ai.studio");
+                  webView.loadUrl(getBaseUrl());
 
                   root.addView(bar, new LinearLayout.LayoutParams(
                           LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                  root.addView(divider, new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
                   root.addView(webView, new LinearLayout.LayoutParams(
                           LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-
                   setContentView(root);
+
+                  syncToggleUi();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  syncToggleUi();
+              }
+
+              private void handleToggleClick() {
+                  if (FloatingService.isRunning) {
+                      stopService(new Intent(this, FloatingService.class));
+                      FloatingService.isRunning = false;
+                      syncToggleUi();
+                      Toast.makeText(this, "Floating OFF", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+
+                  String pin = prefs.getString(KEY_PIN, "").trim();
+                  if (pin.isEmpty()) {
+                      Toast.makeText(this, "Pehle PIN save karein", Toast.LENGTH_SHORT).show();
+                      showConfigDialog();
+                      return;
+                  }
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "Allow 'Display over other apps' first", Toast.LENGTH_LONG).show();
+                      Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:" + getPackageName()));
+                      startActivity(i);
+                      return;
+                  }
+
+                  Intent svc = new Intent(this, FloatingService.class);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      startForegroundService(svc);
+                  } else {
+                      startService(svc);
+                  }
+                  FloatingService.isRunning = true;
+                  syncToggleUi();
+                  Toast.makeText(this, "Floating ON (A = Access, S = Secret)", Toast.LENGTH_SHORT).show();
+              }
+
+              private void syncToggleUi() {
+                  if (toggleBtn == null || statusDot == null) return;
+                  View wrap = (View) toggleBtn.getParent();
+                  boolean on = FloatingService.isRunning;
+
+                  GradientDrawable pill = new GradientDrawable();
+                  pill.setCornerRadius(dp(999));
+                  GradientDrawable dot = new GradientDrawable();
+                  dot.setShape(GradientDrawable.OVAL);
+
+                  if (on) {
+                      pill.setColor(Color.parseColor("#1D1607"));
+                      pill.setStroke(dp(1), Color.parseColor("#F59E0B"));
+                      dot.setColor(Color.parseColor("#10B981"));
+                      toggleBtn.setTextColor(Color.parseColor("#FDE68A"));
+                      toggleBtn.setText("Floating: ON");
+                  } else {
+                      pill.setColor(Color.parseColor("#111722"));
+                      pill.setStroke(dp(1), Color.parseColor("#243040"));
+                      dot.setColor(Color.parseColor("#64748B"));
+                      toggleBtn.setTextColor(Color.parseColor("#94A3B8"));
+                      toggleBtn.setText("Floating: OFF");
+                  }
+                  wrap.setBackground(pill);
+                  statusDot.setBackground(dot);
+              }
+
+              private int dp(int val) {
+                  return Math.round(val * getResources().getDisplayMetrics().density);
+              }
+
+              private String getBaseUrl() {
+                  String u = prefs.getString(KEY_URL, DEFAULT_URL).trim();
+                  if (u.isEmpty()) u = DEFAULT_URL;
+                  while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+                  return u;
+              }
+
+              private void showConfigDialog() {
+                  LinearLayout layout = new LinearLayout(this);
+                  layout.setOrientation(LinearLayout.VERTICAL);
+                  layout.setPadding(dp(20), dp(14), dp(20), dp(6));
+
+                  TextView urlLabel = new TextView(this);
+                  urlLabel.setText("Website URL:");
+                  urlLabel.setTextColor(Color.parseColor("#CBD5E1"));
+                  EditText urlInput = new EditText(this);
+                  urlInput.setText(getBaseUrl());
+                  urlInput.setSingleLine(true);
+
+                  TextView pinLabel = new TextView(this);
+                  pinLabel.setText("Website Passcode (PIN):");
+                  pinLabel.setTextColor(Color.parseColor("#CBD5E1"));
+                  pinLabel.setPadding(0, dp(14), 0, 0);
+                  EditText pinInput = new EditText(this);
+                  pinInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  pinInput.setText(prefs.getString(KEY_PIN, ""));
+                  pinInput.setSingleLine(true);
+
+                  layout.addView(urlLabel);
+                  layout.addView(urlInput);
+                  layout.addView(pinLabel);
+                  layout.addView(pinInput);
+
+                  new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                          .setTitle("FFCloud Setup")
+                          .setView(layout)
+                          .setPositiveButton("Save", (d, w) -> {
+                              String u = urlInput.getText().toString().trim();
+                              while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+                              if (u.isEmpty()) u = DEFAULT_URL;
+                              String p = pinInput.getText().toString().trim();
+                              prefs.edit().putString(KEY_URL, u).putString(KEY_PIN, p).apply();
+                              webView.loadUrl(u);
+                              Toast.makeText(this, "Saved!", Toast.LENGTH_SHORT).show();
+                          })
+                          .setNegativeButton("Cancel", null)
+                          .show();
               }
 
               @Override
@@ -208,6 +379,7 @@ jobs:
           import android.content.Intent;
           import android.graphics.Color;
           import android.graphics.PixelFormat;
+          import android.graphics.Typeface;
           import android.graphics.drawable.GradientDrawable;
           import android.os.Build;
           import android.os.IBinder;
@@ -219,54 +391,58 @@ jobs:
           import android.widget.TextView;
 
           public class FloatingService extends Service {
+              public static volatile boolean isRunning = false;
+
               private WindowManager wm;
               private LinearLayout container;
 
               @Override
               public void onCreate() {
                   super.onCreate();
+                  isRunning = true;
                   startNotif();
-
                   wm = (WindowManager) getSystemService(WINDOW_SERVICE);
                   int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                           ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                           : WindowManager.LayoutParams.TYPE_PHONE;
-
-                  final WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                  WindowManager.LayoutParams params = new WindowManager.LayoutParams(
                           WindowManager.LayoutParams.WRAP_CONTENT,
                           WindowManager.LayoutParams.WRAP_CONTENT,
                           type,
                           WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                           PixelFormat.TRANSLUCENT);
                   params.gravity = Gravity.TOP | Gravity.START;
-                  params.x = 20;
-                  params.y = 300;
+                  params.x = dp(10);
+                  params.y = dp(140);
 
                   container = new LinearLayout(this);
                   container.setOrientation(LinearLayout.VERTICAL);
 
-                  TextView btnA = makeBtn("A", "#2563EB", "access", params);
-                  TextView btnS = makeBtn("S", "#7C3AED", "secret", params);
-
-                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(120, 120);
-                  lp.setMargins(0, 0, 0, 16);
+                  int size = dp(46);
+                  TextView btnA = makeBtn("A", "#F59E0B", "#FDE68A", "access", params);
+                  TextView btnS = makeBtn("S", "#22D3EE", "#A5F3FC", "secret", params);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(size, size);
+                  lp.setMargins(0, 0, 0, dp(10));
                   container.addView(btnA, lp);
-                  container.addView(btnS, new LinearLayout.LayoutParams(120, 120));
-
+                  container.addView(btnS, new LinearLayout.LayoutParams(size, size));
                   wm.addView(container, params);
               }
 
-              private TextView makeBtn(String label, String hex, String keyType, WindowManager.LayoutParams params) {
+              private int dp(int val) {
+                  return Math.round(val * getResources().getDisplayMetrics().density);
+              }
+
+              private TextView makeBtn(String label, String borderHex, String textHex, String keyType, WindowManager.LayoutParams params) {
                   TextView tv = new TextView(this);
                   tv.setText(label);
-                  tv.setTextColor(Color.WHITE);
-                  tv.setTextSize(18);
+                  tv.setTextColor(Color.parseColor(textHex));
+                  tv.setTextSize(16);
+                  tv.setTypeface(Typeface.DEFAULT_BOLD);
                   tv.setGravity(Gravity.CENTER);
-
                   GradientDrawable bg = new GradientDrawable();
                   bg.setShape(GradientDrawable.OVAL);
-                  bg.setColor(Color.parseColor(hex));
-                  bg.setStroke(4, Color.WHITE);
+                  bg.setColor(Color.parseColor("#E60D131C"));
+                  bg.setStroke(dp(2), Color.parseColor(borderHex));
                   tv.setBackground(bg);
 
                   tv.setOnTouchListener(new View.OnTouchListener() {
@@ -325,11 +501,14 @@ jobs:
               @Override
               public void onDestroy() {
                   super.onDestroy();
+                  isRunning = false;
                   if (container != null && wm != null) wm.removeView(container);
               }
 
               @Override
-              public IBinder onBind(Intent intent) { return null; }
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
           }
           EOF
 
@@ -339,10 +518,15 @@ jobs:
           import android.app.Activity;
           import android.content.ClipData;
           import android.content.ClipboardManager;
+          import android.content.SharedPreferences;
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.Looper;
           import android.widget.Toast;
+          import org.json.JSONObject;
+          import java.io.BufferedReader;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
           import java.net.HttpURLConnection;
           import java.net.URL;
           import java.net.URLEncoder;
@@ -361,7 +545,18 @@ jobs:
                   if (hasFocus && !done) {
                       done = true;
                       String type = getIntent().getStringExtra("type");
-                      if (type == null) type = "access";
+                      if (type == null || type.isEmpty()) type = "auto";
+
+                      SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS_NAME, MODE_PRIVATE);
+                      String baseUrl = prefs.getString(MainActivity.KEY_URL, MainActivity.DEFAULT_URL).trim();
+                      while (baseUrl.endsWith("/")) baseUrl = baseUrl.substring(0, baseUrl.length() - 1);
+                      String pin = prefs.getString(MainActivity.KEY_PIN, "").trim();
+
+                      if (pin.isEmpty()) {
+                          Toast.makeText(getApplicationContext(), "App mein PIN save karein pehle!", Toast.LENGTH_LONG).show();
+                          finish();
+                          return;
+                      }
 
                       ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
                       String clip = "";
@@ -371,7 +566,6 @@ jobs:
                               clip = data.getItemAt(0).getText().toString().trim();
                           }
                       }
-
                       if (clip.isEmpty()) {
                           Toast.makeText(getApplicationContext(), "Clipboard khali hai!", Toast.LENGTH_SHORT).show();
                           finish();
@@ -380,22 +574,55 @@ jobs:
 
                       final String finalType = type;
                       final String finalClip = clip;
+                      final String finalUrl = baseUrl;
+                      final String finalPin = pin;
+
                       new Thread(() -> {
+                          HttpURLConnection conn = null;
                           try {
-                              String u = "https://ffcloud.ai.studio/api/save-key?type=" + finalType
-                                      + "&val=" + URLEncoder.encode(finalClip, "UTF-8") + "&pin=1490";
-                              HttpURLConnection conn = (HttpURLConnection) new URL(u).openConnection();
+                              String u = finalUrl + "/api/save-key?type=" + URLEncoder.encode(finalType, "UTF-8")
+                                      + "&val=" + URLEncoder.encode(finalClip, "UTF-8")
+                                      + "&pin=" + URLEncoder.encode(finalPin, "UTF-8");
+                              conn = (HttpURLConnection) new URL(u).openConnection();
                               conn.setRequestMethod("GET");
                               conn.setConnectTimeout(10000);
+                              conn.setReadTimeout(10000);
                               int code = conn.getResponseCode();
-                              conn.disconnect();
+                              InputStream is = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
+                              StringBuilder sb = new StringBuilder();
+                              if (is != null) {
+                                  BufferedReader br = new BufferedReader(new InputStreamReader(is));
+                                  String line;
+                                  while ((line = br.readLine()) != null) sb.append(line);
+                                  br.close();
+                              }
+
+                              String msg;
+                              try {
+                                  JSONObject json = new JSONObject(sb.toString());
+                                  if (code == 200 && json.optBoolean("ok")) {
+                                      if (json.optBoolean("queuedPair")) {
+                                          msg = "Pair queued! (" + json.optInt("pendingPairsCount", 1) + ") Dashboard par add hoga";
+                                      } else {
+                                          String next = json.optString("waitingFor", "secret");
+                                          msg = finalType.toUpperCase() + " saved! Ab " + next.toUpperCase() + " copy karein";
+                                      }
+                                  } else {
+                                      msg = "Failed (" + code + "): " + json.optString("error", "Rejected");
+                                  }
+                              } catch (Exception je) {
+                                  msg = finalType.toUpperCase() + " -> HTTP " + code;
+                              }
+
+                              final String finalMsg = msg;
                               new Handler(Looper.getMainLooper()).post(() ->
-                                      Toast.makeText(getApplicationContext(),
-                                              finalType.toUpperCase() + " -> " + code, Toast.LENGTH_SHORT).show());
+                                      Toast.makeText(getApplicationContext(), finalMsg, Toast.LENGTH_LONG).show());
                           } catch (Exception e) {
                               new Handler(Looper.getMainLooper()).post(() ->
                                       Toast.makeText(getApplicationContext(),
-                                              "Error: " + e.getMessage(), Toast.LENGTH_SHORT).show());
+                                              "Error: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                          } finally {
+                              if (conn != null) conn.disconnect();
                           }
                       }).start();
 
