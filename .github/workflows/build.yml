@@ -1,0 +1,416 @@
+name: Build FFCloud APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - name: Generate Android Project
+        run: |
+          mkdir -p app/src/main/java/com/ffcloud/app
+
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "FFCloud"
+          include ':app'
+          EOF
+
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+          }
+          EOF
+
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.ffcloud.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.ffcloud.app"
+                  minSdk 24
+                  targetSdk 33
+                  versionCode 1
+                  versionName "1.0"
+              }
+              buildTypes {
+                  release { minifyEnabled false }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:label="FFCloud"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".ClipboardActivity"
+                      android:exported="false"
+                      android:theme="@android:style/Theme.Translucent.NoTitleBar"
+                      android:excludeFromRecents="true"
+                      android:noHistory="true"
+                      android:taskAffinity="" />
+
+                  <service android:name=".FloatingService" android:exported="false" />
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/ffcloud/app/MainActivity.java
+          package com.ffcloud.app;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              private WebView webView;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+
+                  LinearLayout bar = new LinearLayout(this);
+                  bar.setOrientation(LinearLayout.HORIZONTAL);
+                  bar.setBackgroundColor(Color.parseColor("#0F172A"));
+                  bar.setPadding(16, 12, 16, 12);
+                  bar.setGravity(Gravity.CENTER_VERTICAL);
+
+                  Button startBtn = new Button(this);
+                  startBtn.setText("Floating ON");
+                  startBtn.setTextColor(Color.WHITE);
+                  startBtn.setBackgroundColor(Color.parseColor("#2563EB"));
+                  startBtn.setOnClickListener(v -> {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+                          Toast.makeText(this, "Allow 'Display over other apps' first", Toast.LENGTH_LONG).show();
+                          Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:" + getPackageName()));
+                          startActivity(i);
+                      } else {
+                          Intent svc = new Intent(this, FloatingService.class);
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              startForegroundService(svc);
+                          } else {
+                              startService(svc);
+                          }
+                      }
+                  });
+
+                  Button stopBtn = new Button(this);
+                  stopBtn.setText("OFF");
+                  stopBtn.setTextColor(Color.WHITE);
+                  stopBtn.setBackgroundColor(Color.parseColor("#DC2626"));
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  lp.setMargins(16, 0, 0, 0);
+                  stopBtn.setLayoutParams(lp);
+                  stopBtn.setOnClickListener(v -> stopService(new Intent(this, FloatingService.class)));
+
+                  bar.addView(startBtn);
+                  bar.addView(stopBtn);
+
+                  webView = new WebView(this);
+                  WebSettings ws = webView.getSettings();
+                  ws.setJavaScriptEnabled(true);
+                  ws.setDomStorageEnabled(true);
+                  webView.setWebViewClient(new WebViewClient());
+                  webView.loadUrl("https://ffcloud.ai.studio");
+
+                  root.addView(bar, new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                  root.addView(webView, new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                  setContentView(root);
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (webView != null && webView.canGoBack()) {
+                      webView.goBack();
+                  } else {
+                      super.onBackPressed();
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/ffcloud/app/FloatingService.java
+          package com.ffcloud.app;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          public class FloatingService extends Service {
+              private WindowManager wm;
+              private LinearLayout container;
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  startNotif();
+
+                  wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                          ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                          : WindowManager.LayoutParams.TYPE_PHONE;
+
+                  final WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          type,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                          PixelFormat.TRANSLUCENT);
+                  params.gravity = Gravity.TOP | Gravity.START;
+                  params.x = 20;
+                  params.y = 300;
+
+                  container = new LinearLayout(this);
+                  container.setOrientation(LinearLayout.VERTICAL);
+
+                  TextView btnA = makeBtn("A", "#2563EB", "access", params);
+                  TextView btnS = makeBtn("S", "#7C3AED", "secret", params);
+
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(120, 120);
+                  lp.setMargins(0, 0, 0, 16);
+                  container.addView(btnA, lp);
+                  container.addView(btnS, new LinearLayout.LayoutParams(120, 120));
+
+                  wm.addView(container, params);
+              }
+
+              private TextView makeBtn(String label, String hex, String keyType, WindowManager.LayoutParams params) {
+                  TextView tv = new TextView(this);
+                  tv.setText(label);
+                  tv.setTextColor(Color.WHITE);
+                  tv.setTextSize(18);
+                  tv.setGravity(Gravity.CENTER);
+
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setShape(GradientDrawable.OVAL);
+                  bg.setColor(Color.parseColor(hex));
+                  bg.setStroke(4, Color.WHITE);
+                  tv.setBackground(bg);
+
+                  tv.setOnTouchListener(new View.OnTouchListener() {
+                      private int initX, initY;
+                      private float touchX, touchY;
+                      private boolean moved;
+
+                      @Override
+                      public boolean onTouch(View v, MotionEvent e) {
+                          switch (e.getAction()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  initX = params.x;
+                                  initY = params.y;
+                                  touchX = e.getRawX();
+                                  touchY = e.getRawY();
+                                  moved = false;
+                                  return true;
+                              case MotionEvent.ACTION_MOVE:
+                                  int dx = (int) (e.getRawX() - touchX);
+                                  int dy = (int) (e.getRawY() - touchY);
+                                  if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+                                      moved = true;
+                                      params.x = initX + dx;
+                                      params.y = initY + dy;
+                                      wm.updateViewLayout(container, params);
+                                  }
+                                  return true;
+                              case MotionEvent.ACTION_UP:
+                                  if (!moved) {
+                                      Intent i = new Intent(FloatingService.this, ClipboardActivity.class);
+                                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                      i.putExtra("type", keyType);
+                                      startActivity(i);
+                                  }
+                                  return true;
+                          }
+                          return false;
+                      }
+                  });
+                  return tv;
+              }
+
+              private void startNotif() {
+                  String chId = "ffcloud_float";
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationChannel ch = new NotificationChannel(chId, "FFCloud Floating", NotificationManager.IMPORTANCE_LOW);
+                      getSystemService(NotificationManager.class).createNotificationChannel(ch);
+                      Notification n = new Notification.Builder(this, chId)
+                              .setContentTitle("FFCloud Floating Active")
+                              .setSmallIcon(android.R.drawable.ic_menu_send)
+                              .build();
+                      startForeground(1, n);
+                  }
+              }
+
+              @Override
+              public void onDestroy() {
+                  super.onDestroy();
+                  if (container != null && wm != null) wm.removeView(container);
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) { return null; }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/ffcloud/app/ClipboardActivity.java
+          package com.ffcloud.app;
+
+          import android.app.Activity;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.widget.Toast;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.net.URLEncoder;
+
+          public class ClipboardActivity extends Activity {
+              private boolean done = false;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus && !done) {
+                      done = true;
+                      String type = getIntent().getStringExtra("type");
+                      if (type == null) type = "access";
+
+                      ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                      String clip = "";
+                      if (cm != null && cm.hasPrimaryClip()) {
+                          ClipData data = cm.getPrimaryClip();
+                          if (data != null && data.getItemCount() > 0 && data.getItemAt(0).getText() != null) {
+                              clip = data.getItemAt(0).getText().toString().trim();
+                          }
+                      }
+
+                      if (clip.isEmpty()) {
+                          Toast.makeText(getApplicationContext(), "Clipboard khali hai!", Toast.LENGTH_SHORT).show();
+                          finish();
+                          return;
+                      }
+
+                      final String finalType = type;
+                      final String finalClip = clip;
+                      new Thread(() -> {
+                          try {
+                              String u = "https://ffcloud.ai.studio/api/save-key?type=" + finalType
+                                      + "&val=" + URLEncoder.encode(finalClip, "UTF-8") + "&pin=1490";
+                              HttpURLConnection conn = (HttpURLConnection) new URL(u).openConnection();
+                              conn.setRequestMethod("GET");
+                              conn.setConnectTimeout(10000);
+                              int code = conn.getResponseCode();
+                              conn.disconnect();
+                              new Handler(Looper.getMainLooper()).post(() ->
+                                      Toast.makeText(getApplicationContext(),
+                                              finalType.toUpperCase() + " -> " + code, Toast.LENGTH_SHORT).show());
+                          } catch (Exception e) {
+                              new Handler(Looper.getMainLooper()).post(() ->
+                                      Toast.makeText(getApplicationContext(),
+                                              "Error: " + e.getMessage(), Toast.LENGTH_SHORT).show());
+                          }
+                      }).start();
+
+                      finish();
+                      overridePendingTransition(0, 0);
+                  }
+              }
+          }
+          EOF
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FFCloud-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
