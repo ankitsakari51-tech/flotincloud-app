@@ -18,13 +18,35 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      
+      - name: Prepare Signing Keystore (for in-place Updates)
+        id: sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/ffcloud.jks"
+            echo "FFCLOUD_KEYSTORE_PATH=$RUNNER_TEMP/ffcloud.jks" >> "$GITHUB_ENV"
+            echo "FFCLOUD_STORE_PASS=${KEYSTORE_PASSWORD:-ffcloud123}" >> "$GITHUB_ENV"
+            echo "FFCLOUD_KEY_ALIAS=${KEY_ALIAS:-ffcloud}" >> "$GITHUB_ENV"
+            echo "FFCLOUD_KEY_PASS=${KEY_PASSWORD:-ffcloud123}" >> "$GITHUB_ENV"
+            echo "Using persistent signing keystore (in-place updates enabled)."
+          else
+            echo "No KEYSTORE_BASE64 secret found yet — using default debug key for this build."
+          fi
+
       - name: Generate Android Project Source
+        env:
+          RUN_NUM: ${{ github.run_number }}
         run: |
           mkdir -p app/src/main/java/com/ffcloud/floating
           mkdir -p app/src/main/res/drawable
           mkdir -p app/src/main/res/mipmap-anydpi-v26
           mkdir -p app/src/main/res/values
+
+          VERSION_CODE=$((100 + RUN_NUM))
 
           cat <<'EOF' > settings.gradle
           pluginManagement {
@@ -41,7 +63,7 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "FFCloudFloating"
+          rootProject.name = "FFCloud"
           include ':app'
           EOF
 
@@ -56,7 +78,7 @@ jobs:
           }
           EOF
 
-          cat <<'EOF' > app/build.gradle
+          cat <<EOF > app/build.gradle
           plugins {
               id 'com.android.application'
           }
@@ -69,11 +91,26 @@ jobs:
                   applicationId 'com.ffcloud.floating'
                   minSdk 26
                   targetSdk 34
-                  versionCode 4
-                  versionName '2.0'
+                  versionCode ${VERSION_CODE}
+                  versionName '2.${RUN_NUM}'
+              }
+
+              signingConfigs {
+                  debug {
+                      def ksPath = System.getenv("FFCLOUD_KEYSTORE_PATH")
+                      if (ksPath != null && file(ksPath).exists()) {
+                          storeFile file(ksPath)
+                          storePassword System.getenv("FFCLOUD_STORE_PASS") ?: "android"
+                          keyAlias System.getenv("FFCLOUD_KEY_ALIAS") ?: "ffcloud"
+                          keyPassword System.getenv("FFCLOUD_KEY_PASS") ?: "android"
+                      }
+                  }
               }
 
               buildTypes {
+                  debug {
+                      signingConfig signingConfigs.debug
+                  }
                   release {
                       minifyEnabled false
                   }
@@ -88,7 +125,7 @@ jobs:
 
           cat <<'EOF' > app/src/main/res/values/strings.xml
           <resources>
-              <string name="app_name">FFCloud Key</string>
+              <string name="app_name">FFCloud</string>
           </resources>
           EOF
 
@@ -166,6 +203,7 @@ jobs:
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
                       android:launchMode="singleTask">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
@@ -206,7 +244,15 @@ jobs:
           import android.text.InputType;
           import android.view.Gravity;
           import android.view.View;
+          import android.webkit.CookieManager;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
           import android.widget.Button;
+          import android.widget.CheckBox;
           import android.widget.EditText;
           import android.widget.LinearLayout;
           import android.widget.TextView;
@@ -225,14 +271,15 @@ jobs:
 
               private static final int REQ_OVERLAY = 1001;
               private static final int REQ_NOTIF = 1002;
+              private static final int REQ_FILE = 1003;
 
               private SharedPreferences prefs;
               private Button toggleBtn;
-              private Button voiceBtn;
-              private TextView targetText;
-              private TextView statusNote;
+              private WebView webView;
               private TextToSpeech previewTts;
               private String pendingTargetAfterPermission = null;
+              private ValueCallback<Uri[]> filePathCallback = null;
+              private String loadedUrl = "";
 
               private int dp(int val) {
                   return Math.round(val * getResources().getDisplayMetrics().density);
@@ -254,10 +301,22 @@ jobs:
                   return "Home";
               }
 
+              private String getBaseUrl() {
+                  String url = prefs.getString(KEY_URL, DEFAULT_URL).trim();
+                  if (url.endsWith("/")) url = url.substring(0, url.length() - 1);
+                  if (url.isEmpty()) url = DEFAULT_URL;
+                  return url;
+              }
+
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
                   prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+
+                  if (getWindow() != null) {
+                      getWindow().setStatusBarColor(Color.parseColor("#090C10"));
+                      getWindow().setNavigationBarColor(Color.parseColor("#090C10"));
+                  }
 
                   previewTts = new TextToSpeech(this, status -> {
                       if (status == TextToSpeech.SUCCESS && previewTts != null) {
@@ -271,106 +330,61 @@ jobs:
                   LinearLayout root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
                   root.setBackgroundColor(Color.parseColor("#090C10"));
-                  root.setGravity(Gravity.CENTER);
-                  root.setPadding(dp(20), dp(36), dp(20), dp(36));
 
-                  LinearLayout card = new LinearLayout(this);
-                  card.setOrientation(LinearLayout.VERTICAL);
-                  card.setBackground(makeCard("#11161D", "#1E293B", 18, dp(1)));
-                  card.setPadding(dp(20), dp(22), dp(20), dp(22));
-                  LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                  // Ultra-clean slim single-row bar: ONLY Floating ON/OFF pill + 1 Gear button
+                  LinearLayout topBar = new LinearLayout(this);
+                  topBar.setOrientation(LinearLayout.HORIZONTAL);
+                  topBar.setGravity(Gravity.CENTER_VERTICAL);
+                  topBar.setBackgroundColor(Color.parseColor("#090C10"));
+                  topBar.setPadding(dp(10), dp(6), dp(10), dp(6));
+                  LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
                           LinearLayout.LayoutParams.MATCH_PARENT,
-                          LinearLayout.LayoutParams.WRAP_CONTENT
+                          dp(46)
                   );
-                  root.addView(card, cardLp);
+                  root.addView(topBar, barLp);
 
-                  TextView title = new TextView(this);
-                  title.setText("FFCloud Key");
-                  title.setTextColor(Color.parseColor("#F3F6FA"));
-                  title.setTextSize(20);
-                  title.setTypeface(null, Typeface.BOLD);
-                  card.addView(title);
-
-                  TextView sub = new TextView(this);
-                  sub.setText("Floating API key sender with voice alerts");
-                  sub.setTextColor(Color.parseColor("#8A97A8"));
-                  sub.setTextSize(13);
-                  LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
-                          LinearLayout.LayoutParams.MATCH_PARENT,
-                          LinearLayout.LayoutParams.WRAP_CONTENT
-                  );
-                  subLp.topMargin = dp(4);
-                  subLp.bottomMargin = dp(18);
-                  card.addView(sub, subLp);
-
-                  // Single Floating ON/OFF Pill Toggle
                   toggleBtn = new Button(this);
                   toggleBtn.setAllCaps(false);
-                  toggleBtn.setTextSize(15);
+                  toggleBtn.setTextSize(13);
                   toggleBtn.setTypeface(null, Typeface.BOLD);
-                  toggleBtn.setMinimumHeight(dp(50));
-                  LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
-                          LinearLayout.LayoutParams.MATCH_PARENT,
-                          dp(52)
-                  );
+                  toggleBtn.setSingleLine(true);
+                  toggleBtn.setPadding(dp(14), 0, dp(14), 0);
                   toggleBtn.setOnClickListener(v -> onToggleFloatingClicked());
-                  card.addView(toggleBtn, tLp);
-
-                  targetText = new TextView(this);
-                  targetText.setTextSize(12);
-                  targetText.setTextColor(Color.parseColor("#94A3B8"));
-                  targetText.setGravity(Gravity.CENTER);
-                  LinearLayout.LayoutParams tgLp = new LinearLayout.LayoutParams(
-                          LinearLayout.LayoutParams.MATCH_PARENT,
-                          LinearLayout.LayoutParams.WRAP_CONTENT
+                  LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.WRAP_CONTENT,
+                          dp(34)
                   );
-                  tgLp.topMargin = dp(10);
-                  tgLp.bottomMargin = dp(16);
-                  card.addView(targetText, tgLp);
+                  topBar.addView(toggleBtn, tLp);
 
-                  // Secondary Controls Row: PIN/URL + Voice Toggle
-                  LinearLayout row = new LinearLayout(this);
-                  row.setOrientation(LinearLayout.HORIZONTAL);
-                  LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                  View spacer = new View(this);
+                  topBar.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+                  TextView gearBtn = new TextView(this);
+                  gearBtn.setText("\u2699");
+                  gearBtn.setTextSize(18);
+                  gearBtn.setTextColor(Color.parseColor("#CBD5E1"));
+                  gearBtn.setGravity(Gravity.CENTER);
+                  gearBtn.setBackground(makeCard("#141C27", "#243142", 10, dp(1)));
+                  gearBtn.setOnClickListener(v -> showSettingsDialog());
+                  topBar.addView(gearBtn, new LinearLayout.LayoutParams(dp(36), dp(34)));
+
+                  // Hairline divider
+                  View divider = new View(this);
+                  divider.setBackgroundColor(Color.parseColor("#1B232E"));
+                  root.addView(divider, new LinearLayout.LayoutParams(
                           LinearLayout.LayoutParams.MATCH_PARENT,
-                          LinearLayout.LayoutParams.WRAP_CONTENT
-                  );
-                  card.addView(row, rowLp);
+                          dp(1)
+                  ));
 
-                  Button settingsBtn = new Button(this);
-                  settingsBtn.setText("PIN & URL");
-                  settingsBtn.setAllCaps(false);
-                  settingsBtn.setTextSize(13);
-                  settingsBtn.setTextColor(Color.parseColor("#E2E8F0"));
-                  settingsBtn.setBackground(makeCard("#17202C", "#243142", 12, dp(1)));
-                  settingsBtn.setOnClickListener(v -> showSettingsDialog());
-                  LinearLayout.LayoutParams b1Lp = new LinearLayout.LayoutParams(0, dp(46), 1f);
-                  b1Lp.rightMargin = dp(8);
-                  row.addView(settingsBtn, b1Lp);
-
-                  voiceBtn = new Button(this);
-                  voiceBtn.setAllCaps(false);
-                  voiceBtn.setTextSize(13);
-                  voiceBtn.setOnClickListener(v -> {
-                      boolean next = !prefs.getBoolean(KEY_VOICE, true);
-                      prefs.edit().putBoolean(KEY_VOICE, next).apply();
-                      updateUi();
-                      if (next) speakPreview("Voice alert on hai");
-                  });
-                  LinearLayout.LayoutParams b2Lp = new LinearLayout.LayoutParams(0, dp(46), 1f);
-                  b2Lp.leftMargin = dp(8);
-                  row.addView(voiceBtn, b2Lp);
-
-                  statusNote = new TextView(this);
-                  statusNote.setTextSize(12);
-                  statusNote.setTextColor(Color.parseColor("#64748B"));
-                  statusNote.setGravity(Gravity.CENTER);
-                  LinearLayout.LayoutParams snLp = new LinearLayout.LayoutParams(
+                  // Full-screen WebView showing the live FFCloud website
+                  webView = new WebView(this);
+                  webView.setBackgroundColor(Color.parseColor("#090C10"));
+                  setupWebView();
+                  root.addView(webView, new LinearLayout.LayoutParams(
                           LinearLayout.LayoutParams.MATCH_PARENT,
-                          LinearLayout.LayoutParams.WRAP_CONTENT
-                  );
-                  snLp.topMargin = dp(16);
-                  card.addView(statusNote, snLp);
+                          0,
+                          1f
+                  ));
 
                   setContentView(root);
                   FloatingOverlayService.setStateListener(() -> runOnUiThread(this::updateUi));
@@ -382,7 +396,64 @@ jobs:
                       }
                   }
 
+                  loadedUrl = getBaseUrl();
+                  webView.loadUrl(loadedUrl);
                   updateUi();
+              }
+
+              private void setupWebView() {
+                  WebSettings s = webView.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setDatabaseEnabled(true);
+                  s.setAllowFileAccess(true);
+                  s.setLoadWithOverviewMode(true);
+                  s.setUseWideViewPort(true);
+                  s.setBuiltInZoomControls(false);
+                  s.setDisplayZoomControls(false);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setCacheMode(WebSettings.LOAD_DEFAULT);
+
+                  CookieManager cm = CookieManager.getInstance();
+                  cm.setAcceptCookie(true);
+                  cm.setAcceptThirdPartyCookies(webView, true);
+
+                  webView.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          Uri uri = request.getUrl();
+                          String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "";
+                          if ("http".equals(scheme) || "https".equals(scheme)) {
+                              return false;
+                          }
+                          try {
+                              startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                          } catch (Exception ignored) {}
+                          return true;
+                      }
+                  });
+
+                  webView.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onShowFileChooser(
+                              WebView view,
+                              ValueCallback<Uri[]> callback,
+                              FileChooserParams params
+                      ) {
+                          if (filePathCallback != null) {
+                              filePathCallback.onReceiveValue(null);
+                          }
+                          filePathCallback = callback;
+                          try {
+                              Intent intent = params.createIntent();
+                              startActivityForResult(intent, REQ_FILE);
+                              return true;
+                          } catch (Exception e) {
+                              filePathCallback = null;
+                              return false;
+                          }
+                      }
+                  });
               }
 
               private void speakPreview(String msg) {
@@ -394,36 +465,16 @@ jobs:
               private void updateUi() {
                   boolean running = FloatingOverlayService.isRunning;
                   String activeTarget = prefs.getString(KEY_TARGET, "home");
-                  boolean voiceOn = prefs.getBoolean(KEY_VOICE, true);
-                  boolean hasPin = !prefs.getString(KEY_PIN, "").trim().isEmpty();
 
                   if (running) {
-                      toggleBtn.setText("Floating: ON  (" + targetLabel(activeTarget) + ")");
+                      toggleBtn.setText("Floating: ON  ·  " + targetLabel(activeTarget));
                       toggleBtn.setTextColor(Color.parseColor("#090C10"));
                       toggleBtn.setBackground(makeCard("#F59E0B", "#FBBF24", 99, dp(1)));
-                      targetText.setText("Drag floating bar to X at bottom to hide it");
-                      targetText.setTextColor(Color.parseColor("#38BDF8"));
                   } else {
                       toggleBtn.setText("Floating: OFF");
-                      toggleBtn.setTextColor(Color.parseColor("#F3F6FA"));
-                      toggleBtn.setBackground(makeCard("#17202C", "#334155", 99, dp(1)));
-                      targetText.setText("Last Target: " + targetLabel(activeTarget));
-                      targetText.setTextColor(Color.parseColor("#8A97A8"));
+                      toggleBtn.setTextColor(Color.parseColor("#E2E8F0"));
+                      toggleBtn.setBackground(makeCard("#141C27", "#334155", 99, dp(1)));
                   }
-
-                  if (voiceOn) {
-                      voiceBtn.setText("Voice: ON");
-                      voiceBtn.setTextColor(Color.parseColor("#6EE7B7"));
-                      voiceBtn.setBackground(makeCard("#0B241E", "#10B981", 12, dp(1)));
-                  } else {
-                      voiceBtn.setText("Voice: OFF");
-                      voiceBtn.setTextColor(Color.parseColor("#94A3B8"));
-                      voiceBtn.setBackground(makeCard("#17202C", "#243142", 12, dp(1)));
-                  }
-
-                  String url = prefs.getString(KEY_URL, DEFAULT_URL);
-                  statusNote.setText((hasPin ? "PIN saved" : "PIN not set") + "  ·  " + url);
-                  statusNote.setTextColor(hasPin ? Color.parseColor("#64748B") : Color.parseColor("#F59E0B"));
               }
 
               private void onToggleFloatingClicked() {
@@ -489,7 +540,7 @@ jobs:
               private void showSettingsDialog() {
                   LinearLayout box = new LinearLayout(this);
                   box.setOrientation(LinearLayout.VERTICAL);
-                  box.setPadding(dp(20), dp(16), dp(20), dp(8));
+                  box.setPadding(dp(20), dp(14), dp(20), dp(8));
 
                   TextView urlLabel = new TextView(this);
                   urlLabel.setText("Website URL");
@@ -498,7 +549,7 @@ jobs:
                   box.addView(urlLabel);
 
                   EditText urlInput = new EditText(this);
-                  urlInput.setText(prefs.getString(KEY_URL, DEFAULT_URL));
+                  urlInput.setText(getBaseUrl());
                   urlInput.setSingleLine(true);
                   urlInput.setHint("https://ffcloud.ai.studio");
                   urlInput.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
@@ -512,7 +563,7 @@ jobs:
                           LinearLayout.LayoutParams.MATCH_PARENT,
                           LinearLayout.LayoutParams.WRAP_CONTENT
                   );
-                  pl.topMargin = dp(14);
+                  pl.topMargin = dp(12);
                   box.addView(pinLabel, pl);
 
                   EditText pinInput = new EditText(this);
@@ -522,28 +573,56 @@ jobs:
                   pinInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
                   box.addView(pinInput);
 
+                  CheckBox voiceCheck = new CheckBox(this);
+                  voiceCheck.setText("Voice Alerts (Hindi / Hinglish)");
+                  voiceCheck.setChecked(prefs.getBoolean(KEY_VOICE, true));
+                  LinearLayout.LayoutParams vl = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT,
+                          LinearLayout.LayoutParams.WRAP_CONTENT
+                  );
+                  vl.topMargin = dp(12);
+                  box.addView(voiceCheck, vl);
+
                   new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                          .setTitle("PIN & Website URL")
+                          .setTitle("FFCloud Settings")
                           .setView(box)
                           .setPositiveButton("Save", (d, w) -> {
                               String url = urlInput.getText().toString().trim();
                               if (url.endsWith("/")) url = url.substring(0, url.length() - 1);
                               if (url.isEmpty()) url = DEFAULT_URL;
                               String pin = pinInput.getText().toString().trim();
+                              boolean voiceOn = voiceCheck.isChecked();
                               prefs.edit()
                                       .putString(KEY_URL, url)
                                       .putString(KEY_PIN, pin)
+                                      .putBoolean(KEY_VOICE, voiceOn)
                                       .apply();
+                              if (!url.equals(loadedUrl)) {
+                                  loadedUrl = url;
+                                  webView.loadUrl(loadedUrl);
+                              }
+                              if (voiceOn) speakPreview("Saved");
                               Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show();
                               updateUi();
                           })
-                          .setNegativeButton("Cancel", null)
+                          .setNeutralButton("Reload Page", (d, w) -> {
+                              if (webView != null) webView.reload();
+                          })
+                          .setNegativeButton("Close", null)
                           .show();
               }
 
               @Override
               protected void onActivityResult(int requestCode, int resultCode, Intent data) {
                   super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == REQ_FILE) {
+                      if (filePathCallback != null) {
+                          Uri[] results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+                          filePathCallback.onReceiveValue(results);
+                          filePathCallback = null;
+                      }
+                      return;
+                  }
                   if (requestCode == REQ_OVERLAY && pendingTargetAfterPermission != null) {
                       String t = pendingTargetAfterPermission;
                       pendingTargetAfterPermission = null;
@@ -553,6 +632,23 @@ jobs:
                           Toast.makeText(this, "Overlay permission required", Toast.LENGTH_SHORT).show();
                       }
                   }
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (webView != null && webView.canGoBack()) {
+                      webView.goBack();
+                      return;
+                  }
+                  super.onBackPressed();
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  try {
+                      CookieManager.getInstance().flush();
+                  } catch (Exception ignored) {}
               }
 
               @Override
@@ -568,6 +664,10 @@ jobs:
                       previewTts.stop();
                       previewTts.shutdown();
                       previewTts = null;
+                  }
+                  if (webView != null) {
+                      webView.destroy();
+                      webView = null;
                   }
                   super.onDestroy();
               }
@@ -650,7 +750,6 @@ jobs:
               private Vibrator vibrator;
               private String activeTarget = "home";
 
-              // Drag state
               private int initX;
               private int initY;
               private float downRawX;
@@ -800,7 +899,6 @@ jobs:
                   barView.setBackground(makeShape("#E6090C10", "#334155", 99, dp(1)));
                   barView.setFocusableInTouchMode(true);
 
-                  // Small target badge (H / E1 / E2)
                   targetBadge = new TextView(this);
                   targetBadge.setText(shortTargetTag(activeTarget));
                   targetBadge.setTextSize(10);
@@ -816,7 +914,6 @@ jobs:
                   targetBadge.setOnTouchListener((v, ev) -> handleTouch(ev, null));
                   barView.addView(targetBadge, tbLp);
 
-                  // Button A (Access Key - Amber)
                   TextView btnA = new TextView(this);
                   btnA.setText("A");
                   btnA.setTextSize(16);
@@ -829,7 +926,6 @@ jobs:
                   btnA.setOnTouchListener((v, ev) -> handleTouch(ev, "access"));
                   barView.addView(btnA, aLp);
 
-                  // Button S (Secret Key - Cyan)
                   TextView btnS = new TextView(this);
                   btnS.setText("S");
                   btnS.setTextSize(16);
@@ -882,8 +978,7 @@ jobs:
                       cx = loc[0] + dismissView.getWidth() / 2f;
                       cy = loc[1] + dismissView.getHeight() / 2f;
                   }
-                  double dist = Math.hypot(rawX - cx, rawY - cy);
-                  return dist <= dp(78);
+                  return Math.hypot(rawX - cx, rawY - cy) <= dp(78);
               }
 
               private void setDismissHighlight(boolean active) {
@@ -979,14 +1074,14 @@ jobs:
               private void toastAndSpeak(String toastMsg, String voiceMsg) {
                   mainHandler.post(() -> {
                       Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show();
-                      if (voiceMsg != null && !voiceMsg.trim().isEmpty() && prefs.getBoolean(MainActivity.KEY_VOICE, true) && tts != null) {
+                      if (voiceMsg != null && !voiceMsg.trim().isEmpty()
+                              && prefs.getBoolean(MainActivity.KEY_VOICE, true) && tts != null) {
                           tts.speak(voiceMsg, TextToSpeech.QUEUE_FLUSH, null, "ff_" + System.currentTimeMillis());
                       }
                   });
               }
 
               private void captureClipboardAndSend(String keyType) {
-                  // Briefly take focus so Android 10+ allows clipboard read from overlay tap
                   barParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
                   try {
                       windowManager.updateViewLayout(barView, barParams);
@@ -1006,7 +1101,6 @@ jobs:
                           }
                       } catch (Exception ignored) {}
 
-                      // Immediately restore non-focusable flag so keyboard/apps behind work normally
                       barParams.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
                       try {
                           windowManager.updateViewLayout(barView, barParams);
@@ -1132,5 +1226,5 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: FFCloud-Floating-APK
+          name: FFCloud-APK
           path: app/build/outputs/apk/debug/app-debug.apk
